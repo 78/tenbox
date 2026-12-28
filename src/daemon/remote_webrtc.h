@@ -7,6 +7,7 @@
 #include <chrono>
 #include <memory>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -104,11 +105,6 @@ public:
     virtual bool SendOnDataChannel(const std::string& label, const std::string& text) = 0;
 };
 
-std::shared_ptr<WebRtcPeer> CreateWebRtcPeer(
-    RemoteFrameReader frame_reader = {},
-    PixelFormat preferred_video_format = PixelFormat::kYuv420p);
-bool NativeWebRtcAvailable();
-
 // One ICE server entry in the W3C `RTCIceServer`-shaped form we also
 // advertise to the browser over the cloud websocket. A single entry can
 // carry multiple URLs sharing the same credentials (e.g. the UDP and TCP
@@ -120,17 +116,22 @@ struct IceServerSpec {
     std::string credential;
 };
 
-// Returns the resolved ICE server list. Source of truth is (in order):
+std::shared_ptr<WebRtcPeer> CreateWebRtcPeer(
+    RemoteFrameReader frame_reader = {},
+    PixelFormat preferred_video_format = PixelFormat::kYuv420p,
+    std::vector<IceServerSpec> ice_servers_override = {});
+bool NativeWebRtcAvailable();
+
+// Parses a W3C-shaped JSON array of RTCIceServer objects (e.g. pushed by the
+// cloud signaling layer in `remote_session.create` with per-session TURN
+// credentials). Returns std::nullopt if `value` is not a non-empty array.
+std::optional<std::vector<IceServerSpec>> ParseIceServersValue(const nlohmann::json& value);
+
+// Returns the resolved default ICE server list. Source of truth is (in order):
 //   1. TENBOX_ICE_SERVERS - JSON array of W3C-shaped entries, supports
 //      STUN + TURN with credentials.
 //   2. TENBOX_STUN_SERVERS - legacy comma-separated STUN-only URLs.
-//   3. Built-in CN-reachable STUN defaults.
-// Exposed so the cloud tunnel can advertise the same list to the
-// browser-side RTCPeerConnection - keeping both peers probing the same
-// set avoids one giving up on srflx because it picked a server the
-// other peer cannot reach. See docs/turn-rollout.md in tenbox-cloud for
-// the production provisioning plan (TURN credentials are minted by the
-// cloud signaling layer, not the daemon).
+//   3. Built-in globally reachable STUN default (stun.cloudflare.com:3478).
 std::vector<IceServerSpec> ResolvedIceServers();
 
 }  // namespace tenbox::daemon

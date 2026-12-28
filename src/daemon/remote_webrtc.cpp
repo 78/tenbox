@@ -97,67 +97,28 @@ std::vector<std::string> SplitCommaSeparated(std::string_view view) {
     return out;
 }
 
-// Built-in defaults used when neither TENBOX_ICE_SERVERS nor
-// TENBOX_STUN_SERVERS is set. Defaults are skewed for mainland China
-// deployments because that's where most of the production fleet lives
-// today and Google STUN (stun.l.google.com:19302) is regularly
-// UDP-blackholed by CN ISPs, which previously made WebRTC setup time
-// out at "creating answer". Order matters - libdatachannel probes them
-// in sequence:
-//   1. Tencent  - rock solid in CN, used by every domestic Live SDK
-//   2. Xiaomi   - secondary domestic option, embedded in MiWiFi routers
-//   3. Cloudflare - global fallback for users outside CN; CF anycast is
-//                   reachable with low latency from the mainland too,
-//                   so it doubles as a third tier when the first two are
-//                   busy or filtered.
+// Built-in default used when neither TENBOX_ICE_SERVERS nor
+// TENBOX_STUN_SERVERS is set and the cloud did not supply per-session
+// ice_servers.
+//
+// IMPORTANT: libdatachannel / libjuice shuffles `config.iceServers` and picks
+// ONLY ONE STUN server per PeerConnection with NO fallback if that STUN times
+// out (see libdatachannel src/impl/icetransport.cpp). Including region-specific
+// STUN servers (such as stun.qq.com or stun.miwifi.com, whose UDP packets are
+// frequently dropped from Taiwan / overseas) therefore causes random 33%-67%
+// session failures. Cloudflare STUN anycast is reachable globally and from
+// mainland China with low latency, so we keep a single reliable STUN default.
 IceServerSpec DefaultStunServers() {
     IceServerSpec spec;
     spec.urls = {
-        "stun:stun.qq.com:3478",
-        "stun:stun.miwifi.com:3478",
         "stun:stun.cloudflare.com:3478",
     };
     return spec;
 }
 
-// Parses TENBOX_ICE_SERVERS, a JSON array of W3C-shaped RTCIceServer
-// dictionaries:
-//
-//   [
-//     {"urls":["stun:stun.qq.com:3478"]},
-//     {"urls":["turn:turn.tenbox.ai:3478?transport=udp",
-//              "turn:turn.tenbox.ai:3478?transport=tcp"],
-//      "username":"1735689600:u_42:s_abc",
-//      "credential":"base64-hmac-sha1"}
-//   ]
-//
-// `urls` may also be a single string (matching the W3C union type).
-// Entries with zero usable URLs are dropped silently.
-//
-// Credentials are almost always unused on the daemon side - in
-// production only the browser peer receives TURN credentials, because
-// a WebRTC session succeeds as long as *one* peer contributes a relay
-// candidate and the daemon is rarely the constrained side. The schema
-// still parses them so the same env var works for self-hosted
-// operators who want the daemon to relay through their own TURN.
-std::optional<std::vector<IceServerSpec>> ParseIceServersJson(std::string_view raw) {
+std::optional<std::vector<IceServerSpec>> ParseIceServersArray(const nlohmann::json& parsed) {
+    if (!parsed.is_array()) return std::nullopt;
     std::vector<IceServerSpec> out;
-    nlohmann::json parsed;
-    try {
-        parsed = nlohmann::json::parse(raw);
-    } catch (const std::exception& e) {
-        std::fprintf(stdout,
-                     "[WARN]  remote_webrtc: TENBOX_ICE_SERVERS is not valid JSON: %s\n",
-                     e.what());
-        std::fflush(stdout);
-        return std::nullopt;
-    }
-    if (!parsed.is_array()) {
-        std::fprintf(stdout,
-                     "[WARN]  remote_webrtc: TENBOX_ICE_SERVERS must be a JSON array\n");
-        std::fflush(stdout);
-        return std::nullopt;
-    }
     for (const auto& entry : parsed) {
         if (!entry.is_object()) continue;
         IceServerSpec spec;
@@ -179,7 +140,28 @@ std::optional<std::vector<IceServerSpec>> ParseIceServersJson(std::string_view r
         }
         out.push_back(std::move(spec));
     }
+    if (out.empty()) return std::nullopt;
     return out;
+}
+
+std::optional<std::vector<IceServerSpec>> ParseIceServersJson(std::string_view raw) {
+    nlohmann::json parsed;
+    try {
+        parsed = nlohmann::json::parse(raw);
+    } catch (const std::exception& e) {
+        std::fprintf(stdout,
+                     "[WARN]  remote_webrtc: TENBOX_ICE_SERVERS is not valid JSON: %s\n",
+                     e.what());
+        std::fflush(stdout);
+        return std::nullopt;
+    }
+    if (!parsed.is_array()) {
+        std::fprintf(stdout,
+                     "[WARN]  remote_webrtc: TENBOX_ICE_SERVERS must be a JSON array\n");
+        std::fflush(stdout);
+        return std::nullopt;
+    }
+    return ParseIceServersArray(parsed);
 }
 
 std::vector<IceServerSpec> ConfiguredIceServers() {
@@ -319,16 +301,28 @@ class NativeWebRtcPeer final
     : public WebRtcPeer,
       public std::enable_shared_from_this<NativeWebRtcPeer> {
 public:
-    explicit NativeWebRtcPeer(RemoteFrameReader frame_reader, PixelFormat preferred_video_format)
+    explicit NativeWebRtcPeer(RemoteFrameReader frame_reader,
+                              PixelFormat preferred_video_format,
+                              std::vector<IceServerSpec> ice_servers_override = {})
         : frame_reader_(std::move(frame_reader)),
           preferred_video_format_(preferred_video_format) {
         EnsureLibDatachannelLoggerInstalled();
         rtc::Configuration config;
-        for (const auto& spec : ConfiguredIceServers()) {
+        const auto ice_servers = ice_servers_override.empty()
+            ? ConfiguredIceServers()
+            : std::move(ice_servers_override);
+        for (const auto& spec : ice_servers) {
             for (const auto& url : spec.urls) {
                 try {
                     auto built = BuildRtcIceServer(url, spec.username, spec.credential);
                     if (built) {
+                        // libjuice only supports TURN over UDP; skip TCP/TLS
+                        // TURN entries cleanly on the daemon side (the browser
+                        // still receives the full list including TCP/TLS).
+                        if (built->type == rtc::IceServer::Type::Turn &&
+                            built->relayType != rtc::IceServer::RelayType::TurnUdp) {
+                            continue;
+                        }
                         config.iceServers.push_back(std::move(*built));
                     } else {
                         std::fprintf(stdout,
@@ -1597,16 +1591,22 @@ private:
 
 std::shared_ptr<WebRtcPeer> CreateWebRtcPeer(
     RemoteFrameReader frame_reader,
-    PixelFormat preferred_video_format) {
+    PixelFormat preferred_video_format,
+    std::vector<IceServerSpec> ice_servers_override) {
     auto peer = std::make_shared<NativeWebRtcPeer>(
         std::move(frame_reader),
-        preferred_video_format);
+        preferred_video_format,
+        std::move(ice_servers_override));
     peer->InstallCallbacks();
     return peer;
 }
 
 bool NativeWebRtcAvailable() {
     return true;
+}
+
+std::optional<std::vector<IceServerSpec>> ParseIceServersValue(const nlohmann::json& value) {
+    return ParseIceServersArray(value);
 }
 
 std::vector<IceServerSpec> ResolvedIceServers() {

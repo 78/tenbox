@@ -2599,14 +2599,16 @@ nlohmann::json CloudTunnel::CancelImageDownload(const nlohmann::json& payload) {
 std::shared_ptr<WebRtcPeer> CloudTunnel::CreateRemotePeer(
     const std::string& session_id,
     const std::string& vm_id,
-    PixelFormat preferred_video_format) {
+    PixelFormat preferred_video_format,
+    std::vector<IceServerSpec> ice_servers) {
     auto peer = CreateWebRtcPeer(
         [this, vm_id](RemoteVideoFrame* frame, bool need_full,
                       std::chrono::milliseconds wait_timeout) {
             if (!frame) return false;
             return runtime_manager_.ReadRemoteFrame(vm_id, frame, need_full, wait_timeout);
         },
-        preferred_video_format);
+        preferred_video_format,
+        std::move(ice_servers));
     if (peer) {
         peer->SetDataChannelHandler([this, vm_id](const nlohmann::json& message) {
             HandleDataChannelMessage(vm_id, message);
@@ -2875,26 +2877,27 @@ nlohmann::json CloudTunnel::CreateRemoteSession(const std::string& vm_id, const 
     const PixelFormat video_pixel_format = ParseRemoteVideoPixelFormat(payload);
     (void)runtime_manager_.SetDisplaySize(vm_id, display_width, display_height);
     (void)runtime_manager_.SetRemoteVideoPixelFormat(vm_id, video_pixel_format);
+    std::vector<IceServerSpec> session_ice_servers;
+    if (auto it = payload.find("ice_servers"); it != payload.end()) {
+        if (auto parsed = ParseIceServersValue(*it); parsed && !parsed->empty()) {
+            session_ice_servers = std::move(*parsed);
+        }
+    }
+    const auto effective_ice_servers = session_ice_servers.empty()
+        ? ResolvedIceServers()
+        : session_ice_servers;
     {
         std::lock_guard<std::mutex> lock(remote_peers_mu_);
-        auto peer = CreateRemotePeer(session->session_id, vm_id, video_pixel_format);
+        auto peer = CreateRemotePeer(
+            session->session_id, vm_id, video_pixel_format, session_ice_servers);
         peer->SetVideoBitrate(video_bitrate_bps);
         remote_peers_[session->session_id] = std::move(peer);
     }
     auto json = ToJson(*session);
     json["video_bitrate_bps"] = video_bitrate_bps;
     json["video_pixel_format"] = RemoteVideoPixelFormatName(video_pixel_format);
-    // Advertise the same ICE server list the daemon itself is using so
-    // both peers agree on the candidate-gathering servers (see
-    // ResolvedIceServers for why the STUN defaults skew toward
-    // CN-reachable hosts; operators can override via TENBOX_ICE_SERVERS
-    // JSON or the legacy TENBOX_STUN_SERVERS comma list). In the
-    // self-hosted deployment path the daemon advertises this list
-    // verbatim; in the managed cloud path the control-plane rewrites
-    // the payload downstream to inject per-user TURN credentials (see
-    // tenbox-cloud/docs/turn-rollout.md).
     nlohmann::json ice_servers = nlohmann::json::array();
-    for (const auto& spec : ResolvedIceServers()) {
+    for (const auto& spec : effective_ice_servers) {
         nlohmann::json entry;
         nlohmann::json urls = nlohmann::json::array();
         for (const auto& url : spec.urls) urls.push_back(url);
