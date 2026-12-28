@@ -18,8 +18,11 @@ extern "C" {
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -392,6 +395,79 @@ std::string RandomWsKey() {
     return out;
 }
 
+void ConfigureSocketKeepalive(int fd) {
+    const int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    const int idle_sec = 30;
+    const int intvl_sec = 10;
+    const int cnt = 3;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle_sec, sizeof(idle_sec));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl_sec, sizeof(intvl_sec));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#ifdef TCP_USER_TIMEOUT
+    // Fail stalled writes within 30s instead of waiting ~15m for Linux's
+    // default 15 TCP retransmits after a silent NAT/PPPoE drop.
+    const unsigned int user_timeout_ms = 30000;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+#endif
+}
+
+std::vector<uint8_t> BuildWsFrame(uint8_t opcode, std::string_view payload) {
+    std::vector<uint8_t> frame;
+    frame.reserve(payload.size() + 14);
+    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0f)));
+    const uint64_t len = payload.size();
+    if (len < 126) {
+        frame.push_back(static_cast<uint8_t>(0x80 | len));
+    } else if (len <= 0xffff) {
+        frame.push_back(0x80 | 126);
+        frame.push_back(static_cast<uint8_t>((len >> 8) & 0xff));
+        frame.push_back(static_cast<uint8_t>(len & 0xff));
+    } else {
+        frame.push_back(0x80 | 127);
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            frame.push_back(static_cast<uint8_t>((len >> shift) & 0xff));
+        }
+    }
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    const uint32_t m = rng();
+    const uint8_t mask[4] = {
+        static_cast<uint8_t>((m >> 24) & 0xff),
+        static_cast<uint8_t>((m >> 16) & 0xff),
+        static_cast<uint8_t>((m >> 8) & 0xff),
+        static_cast<uint8_t>(m & 0xff),
+    };
+    frame.insert(frame.end(), std::begin(mask), std::end(mask));
+    for (size_t i = 0; i < payload.size(); ++i) {
+        frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]);
+    }
+    return frame;
+}
+
+bool IsEnvDisabled(const char* name) {
+    const char* val = std::getenv(name);
+    if (!val || val[0] == '\0') return false;
+    std::string_view sv(val);
+    return sv != "0" && sv != "false" && sv != "FALSE" && sv != "no" && sv != "NO";
+}
+
+uint16_t ConfiguredSshPort() {
+    const char* val = std::getenv("TENBOX_SSH_PORT");
+    if (!val || val[0] == '\0') return 22;
+    char* end = nullptr;
+    const long port = std::strtol(val, &end, 10);
+    if (!end || *end != '\0' || port < 1 || port > 65535) return 22;
+    return static_cast<uint16_t>(port);
+}
+
+void WakeEventFd(int efd) {
+    if (efd < 0) return;
+    const uint64_t one = 1;
+    const ssize_t ignored = ::write(efd, &one, sizeof(one));
+    (void)ignored;
+}
+
 }  // namespace
 
 uint64_t CloudTunnel::CachedDirectorySizeBytes(const std::string& path) const {
@@ -423,8 +499,10 @@ void CloudTunnel::EvictDiskCacheEntry(const std::string& path) {
 }
 
 CloudTunnel::CloudTunnel(DaemonConfig config, VmStore& store, RuntimeManager& runtime_manager)
-    : config_(std::move(config)), store_(store), runtime_manager_(runtime_manager) {
-    start_time_seconds_ = UnixNow();
+    : config_(std::move(config)),
+      store_(store),
+      runtime_manager_(runtime_manager),
+      start_time_(std::chrono::steady_clock::now()) {
     runtime_manager_.SetCursorCallback([this](const std::string& vm_id, nlohmann::json cursor) {
         PublishRemoteCursor(vm_id, std::move(cursor));
     });
@@ -479,6 +557,19 @@ bool CloudTunnel::Start(std::string* error) {
     // VM per minute, regardless of how often the cloud polls).
     std::cerr << "[INFO] disk_usage cache enabled (ttl=60s, evicted on vm.delete)\n";
     if (config_.cloud_url.empty()) return true;
+    // Resolve host_id_ once before spawning threads so background callbacks
+    // can read it without synchronization.
+    WsUrl parsed_url;
+    if (ParseWsUrl(config_.cloud_url, &parsed_url, nullptr)) {
+        host_id_ = parsed_url.host_id.empty()
+            ? LoadOrCreateDeviceId(config_.data_dir)
+            : parsed_url.host_id;
+    }
+    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd_ < 0) {
+        if (error) *error = std::string("eventfd failed: ") + std::strerror(errno);
+        return false;
+    }
     running_ = true;
     thread_ = std::thread(&CloudTunnel::ThreadMain, this);
     tick_thread_ = std::thread(&CloudTunnel::TickMain, this);
@@ -487,24 +578,78 @@ bool CloudTunnel::Start(std::string* error) {
 
 void CloudTunnel::Stop() {
     running_ = false;
-    Disconnect();
+    CloseAllTcpTunnels();
+    WakeIoThread();
     if (thread_.joinable()) thread_.join();
     if (tick_thread_.joinable()) tick_thread_.join();
+    {
+        std::unique_lock<std::mutex> lock(workers_mu_);
+        workers_cv_.wait(lock, [this]() { return active_workers_ == 0; });
+    }
+    if (wake_fd_ >= 0) {
+        ::close(wake_fd_);
+        wake_fd_ = -1;
+    }
     if (llm_proxy_) {
         llm_proxy_->Stop();
         llm_proxy_.reset();
     }
 }
 
+void CloudTunnel::WakeIoThread() {
+    if (wake_fd_ < 0) return;
+    const uint64_t one = 1;
+    const ssize_t ignored = ::write(wake_fd_, &one, sizeof(one));
+    (void)ignored;
+}
+
+bool CloudTunnel::WaitSocket(int fd, short events, std::chrono::steady_clock::time_point deadline) {
+    while (running_) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now).count();
+        if (remaining_ms <= 0) return false;
+        const int timeout_ms = static_cast<int>(std::min<int64_t>(remaining_ms, 1000));
+        struct pollfd pfds[2]{};
+        pfds[0].fd = fd;
+        pfds[0].events = events;
+        nfds_t nfds = 1;
+        if (wake_fd_ >= 0) {
+            pfds[1].fd = wake_fd_;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+        const int rc = ::poll(pfds, nfds, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (rc == 0) continue;
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drained = 0;
+            while (::read(wake_fd_, &drained, sizeof(drained)) > 0) {}
+            if (!running_) return false;
+        }
+        if (pfds[0].revents != 0) {
+            return (pfds[0].revents & (POLLNVAL)) == 0;
+        }
+    }
+    return false;
+}
+
 void CloudTunnel::Disconnect() {
-    // Flip the gate first so any background producer that wakes up mid-
-    // teardown bails out instead of racing into SSL_write on a half-closed
-    // SSL object.
+    // Flip the gate first so background producers stop enqueueing new frames.
+    // Disconnect() is only invoked on ThreadMain, which is the sole owner of
+    // `ssl_` and `fd_`, so no concurrent SSL_read/SSL_write can race with free.
     connected_.store(false);
+    CloseAllTcpTunnels();
+    {
+        std::lock_guard<std::mutex> lock(send_queue_mu_);
+        send_queue_.clear();
+    }
+    rx_buf_.clear();
     if (ssl_) {
-        // Best-effort shutdown; SSL_shutdown returning 0 means peer hasn't
-        // sent close_notify yet, but we always close the underlying fd next
-        // so a half-shut state can't linger.
         SSL_shutdown(ssl_);
         SSL_free(ssl_);
         ssl_ = nullptr;
@@ -521,10 +666,66 @@ void CloudTunnel::Disconnect() {
     tls_enabled_ = false;
 }
 
+CloudTunnel::IoStatus CloudTunnel::RawRead(void* data, size_t size, size_t* nread) {
+    *nread = 0;
+    if (tls_enabled_) {
+        ERR_clear_error();
+        const int n = SSL_read(ssl_, data, static_cast<int>(size));
+        if (n > 0) {
+            *nread = static_cast<size_t>(n);
+            return IoStatus::kOk;
+        }
+        const int err = SSL_get_error(ssl_, n);
+        if (err == SSL_ERROR_WANT_READ) return IoStatus::kWantRead;
+        if (err == SSL_ERROR_WANT_WRITE) return IoStatus::kWantWrite;
+        return IoStatus::kClosed;
+    }
+    const ssize_t n = ::recv(fd_, data, size, 0);
+    if (n > 0) {
+        *nread = static_cast<size_t>(n);
+        return IoStatus::kOk;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return IoStatus::kWantRead;
+    }
+    return IoStatus::kClosed;
+}
+
+CloudTunnel::IoStatus CloudTunnel::RawWrite(const void* data, size_t size, size_t* nwritten) {
+    *nwritten = 0;
+    if (tls_enabled_) {
+        ERR_clear_error();
+        const int n = SSL_write(ssl_, data, static_cast<int>(size));
+        if (n > 0) {
+            *nwritten = static_cast<size_t>(n);
+            return IoStatus::kOk;
+        }
+        const int err = SSL_get_error(ssl_, n);
+        if (err == SSL_ERROR_WANT_WRITE) return IoStatus::kWantWrite;
+        if (err == SSL_ERROR_WANT_READ) return IoStatus::kWantRead;
+        return IoStatus::kClosed;
+    }
+    const ssize_t n = ::send(fd_, data, size, MSG_NOSIGNAL);
+    if (n > 0) {
+        *nwritten = static_cast<size_t>(n);
+        return IoStatus::kOk;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return IoStatus::kWantWrite;
+    }
+    return IoStatus::kClosed;
+}
+
 bool CloudTunnel::Connect(std::string* error) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kConnectTimeout = std::chrono::seconds(10);
+    constexpr auto kHandshakeTimeout = std::chrono::seconds(15);
+
     WsUrl url;
     if (!ParseWsUrl(config_.cloud_url, &url, error)) return false;
-    host_id_ = url.host_id.empty() ? LoadOrCreateDeviceId(config_.data_dir) : url.host_id;
+    if (host_id_.empty()) {
+        host_id_ = url.host_id.empty() ? LoadOrCreateDeviceId(config_.data_dir) : url.host_id;
+    }
     if (url.host_id.empty()) {
         url.target += (url.target.find('?') == std::string::npos ? "?" : "&");
         url.target += "host_id=" + host_id_;
@@ -555,30 +756,40 @@ bool CloudTunnel::Connect(std::string* error) {
         return false;
     }
 
-    // Walk every candidate so a transient failure on the first record
-    // (e.g. one Cloudflare anycast IP that happens to be flapping) still
-    // tries the next. Capture the last connect() errno so the caller can
-    // log "tried 1.2.3.4:443 -> ECONNREFUSED" instead of the previous
-    // opaque "failed to connect cloud gateway".
+    // Walk every candidate with a bounded non-blocking connect timeout so a
+    // blackholed IPv6/IPv4 record fails over in 10s instead of blocking for
+    // Linux's ~127s default SYN retry window.
     int fd = -1;
     int last_errno = 0;
     char last_addr[64] = {};
-    for (auto* rp = result; rp; rp = rp->ai_next) {
-        fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+    for (auto* rp = result; rp && running_; rp = rp->ai_next) {
+        fd = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                      rp->ai_protocol);
         if (fd < 0) {
             last_errno = errno;
             continue;
         }
+        bool connected = false;
         if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
-            // Stash the address we actually connected to in case TLS or
-            // the WS handshake fails later and we want to log it.
-            (void)::getnameinfo(rp->ai_addr, rp->ai_addrlen, last_addr,
-                                sizeof(last_addr), nullptr, 0, NI_NUMERICHOST);
-            break;
+            connected = true;
+        } else if (errno == EINPROGRESS) {
+            if (WaitSocket(fd, POLLOUT, Clock::now() + kConnectTimeout)) {
+                int so_err = 0;
+                socklen_t so_len = sizeof(so_err);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                    connected = true;
+                } else {
+                    last_errno = so_err != 0 ? so_err : ETIMEDOUT;
+                }
+            } else {
+                last_errno = running_ ? ETIMEDOUT : EINTR;
+            }
+        } else {
+            last_errno = errno;
         }
-        last_errno = errno;
         (void)::getnameinfo(rp->ai_addr, rp->ai_addrlen, last_addr,
                             sizeof(last_addr), nullptr, 0, NI_NUMERICHOST);
+        if (connected) break;
         ::close(fd);
         fd = -1;
     }
@@ -593,36 +804,22 @@ bool CloudTunnel::Connect(std::string* error) {
         }
         return false;
     }
+    ConfigureSocketKeepalive(fd);
     fd_ = fd;
     tls_enabled_ = url.tls;
 
+    const auto handshake_deadline = Clock::now() + kHandshakeTimeout;
     if (tls_enabled_) {
-        // One-time process init is implicit on OpenSSL >= 1.1; SSL_CTX_new
-        // pulls in the modern auto-init path. Verify against the system CA
-        // bundle and pin the SNI/peer hostname so a hostile cloud relay
-        // can't impersonate my.tenbox.ai with a different valid cert.
         ssl_ctx_ = SSL_CTX_new(TLS_client_method());
         if (!ssl_ctx_) {
             Disconnect();
             if (error) *error = "SSL_CTX_new failed";
             return false;
         }
-        // Floor at TLS 1.2; let OpenSSL negotiate the highest version the
-        // peer supports (typically TLS 1.3 with Cloudflare). We previously
-        // also pinned the *max* to 1.2 because tcpdump showed an early
-        // Application Data record landing before the client's Finished,
-        // which Cloudflare rejected with a fatal `unexpected_message`
-        // alert. The real cause was a tick-thread race that called
-        // SSL_write() while SSL_connect() was still in flight (see
-        // connected_ in cloud_tunnel.h); now that the gate is correct
-        // there is no reason to forgo 1.3.
         SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_2_VERSION);
         SSL_CTX_set_default_verify_paths(ssl_ctx_);
         SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
-        // Advertise ALPN "http/1.1" on the TLS ClientHello. CF and other
-        // edges sometimes treat a missing ALPN as a bot-like fingerprint;
-        // browsers + curl always send one. Pinning http/1.1 also keeps
-        // us off any future h2/h3 negotiation path we don't speak.
+        SSL_CTX_set_mode(ssl_ctx_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         static const unsigned char kAlpnHttp11[] = {8, 'h','t','t','p','/','1','.','1'};
         SSL_CTX_set_alpn_protos(ssl_ctx_, kAlpnHttp11, sizeof(kAlpnHttp11));
         ssl_ = SSL_new(ssl_ctx_);
@@ -634,7 +831,27 @@ bool CloudTunnel::Connect(std::string* error) {
         SSL_set_tlsext_host_name(ssl_, url.host.c_str());
         SSL_set1_host(ssl_, url.host.c_str());
         SSL_set_fd(ssl_, fd_);
-        if (SSL_connect(ssl_) != 1) {
+        while (true) {
+            ERR_clear_error();
+            const int rc = SSL_connect(ssl_);
+            if (rc == 1) break;
+            const int ssl_err = SSL_get_error(ssl_, rc);
+            if (ssl_err == SSL_ERROR_WANT_READ) {
+                if (!WaitSocket(fd_, POLLIN, handshake_deadline)) {
+                    Disconnect();
+                    if (error) *error = "TLS handshake timed out";
+                    return false;
+                }
+                continue;
+            }
+            if (ssl_err == SSL_ERROR_WANT_WRITE) {
+                if (!WaitSocket(fd_, POLLOUT, handshake_deadline)) {
+                    Disconnect();
+                    if (error) *error = "TLS handshake timed out";
+                    return false;
+                }
+                continue;
+            }
             const long verify = SSL_get_verify_result(ssl_);
             unsigned long err = ERR_get_error();
             char buf[256] = {};
@@ -658,10 +875,6 @@ bool CloudTunnel::Connect(std::string* error) {
     const bool default_port = (url.tls && url.port == "443") ||
                                (!url.tls && url.port == "80");
     if (!default_port) request << ":" << url.port;
-    // User-Agent identifies us in cloud-side logs and avoids any edge
-    // network (Cloudflare bot fight mode etc.) that disfavours
-    // UA-less clients. Format follows the tenboxd/<version> convention
-    // used by host_updater's apt invocation.
     request << "\r\n"
             << "User-Agent: tenboxd/" << TENBOX_VERSION << "\r\n"
             << "Upgrade: websocket\r\n"
@@ -669,128 +882,358 @@ bool CloudTunnel::Connect(std::string* error) {
             << "Sec-WebSocket-Version: 13\r\n"
             << "Sec-WebSocket-Key: " << RandomWsKey() << "\r\n\r\n";
     const std::string req = request.str();
-    if (!TransportSend(req.data(), req.size())) {
+    size_t sent = 0;
+    while (sent < req.size()) {
+        size_t n = 0;
+        const auto st = RawWrite(req.data() + sent, req.size() - sent, &n);
+        if (st == IoStatus::kOk) {
+            sent += n;
+            continue;
+        }
+        if (st == IoStatus::kWantWrite || st == IoStatus::kWantRead) {
+            const short ev = (st == IoStatus::kWantRead) ? POLLIN : POLLOUT;
+            if (!WaitSocket(fd_, ev, handshake_deadline)) {
+                Disconnect();
+                if (error) *error = "WebSocket handshake send timed out";
+                return false;
+            }
+            continue;
+        }
         Disconnect();
         if (error) *error = "failed to send WebSocket handshake";
         return false;
     }
 
     std::string response;
-    char ch = 0;
-    while (response.find("\r\n\r\n") == std::string::npos) {
-        if (!TransportRecv(&ch, 1)) {
-            Disconnect();
-            if (error) *error = "failed to read WebSocket handshake";
-            return false;
+    size_t header_end = std::string::npos;
+    char tmp[1024];
+    while ((header_end = response.find("\r\n\r\n")) == std::string::npos) {
+        size_t n = 0;
+        const auto st = RawRead(tmp, sizeof(tmp), &n);
+        if (st == IoStatus::kOk) {
+            response.append(tmp, n);
+            if (response.size() > 16384 && response.find("\r\n\r\n") == std::string::npos) {
+                Disconnect();
+                if (error) *error = "WebSocket handshake response too large";
+                return false;
+            }
+            continue;
         }
-        response.push_back(ch);
-        if (response.size() > 8192) {
-            Disconnect();
-            if (error) *error = "WebSocket handshake response too large";
-            return false;
+        if (st == IoStatus::kWantRead || st == IoStatus::kWantWrite) {
+            const short ev = (st == IoStatus::kWantWrite) ? POLLOUT : POLLIN;
+            if (!WaitSocket(fd_, ev, handshake_deadline)) {
+                Disconnect();
+                if (error) *error = "WebSocket handshake recv timed out";
+                return false;
+            }
+            continue;
         }
+        Disconnect();
+        if (error) *error = "failed to read WebSocket handshake";
+        return false;
     }
-    if (response.find(" 101 ") == std::string::npos) {
+    const std::string header = response.substr(0, header_end);
+    if (header.find(" 101 ") == std::string::npos) {
         Disconnect();
         if (error) *error = "cloud gateway did not accept WebSocket upgrade";
         return false;
     }
-    // Only now is it safe for the tick thread / log flusher / event
-    // callbacks to write WS frames. See cloud_tunnel.h::connected_ for why
-    // gating on fd_ alone produced a TLS `unexpected_message` regression.
+    // Preserve any WebSocket frame bytes that arrived in the same TLS record
+    // immediately after the HTTP 101 response headers.
+    const size_t body_offset = header_end + 4;
+    if (body_offset < response.size()) {
+        rx_buf_.assign(response.begin() + static_cast<std::ptrdiff_t>(body_offset),
+                       response.end());
+    }
     connected_.store(true);
     return true;
 }
 
-bool CloudTunnel::TransportSend(const void* data, size_t size) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    while (size > 0) {
-        ssize_t n;
-        if (tls_enabled_) {
-            n = SSL_write(ssl_, p, static_cast<int>(size));
-        } else {
-            n = ::send(fd_, p, size, MSG_NOSIGNAL);
+bool CloudTunnel::EnqueueFrame(uint8_t opcode, std::string_view payload) {
+    if (!connected_.load()) return false;
+    auto frame = BuildWsFrame(opcode, payload);
+    {
+        std::lock_guard<std::mutex> lock(send_queue_mu_);
+        if (!connected_.load()) return false;
+        if (send_queue_.size() >= kMaxSendQueueFrames) {
+            return false;
         }
-        if (n <= 0) return false;
-        p += n;
-        size -= static_cast<size_t>(n);
+        send_queue_.push_back(std::move(frame));
     }
-    return true;
-}
-
-bool CloudTunnel::TransportRecv(void* data, size_t size) {
-    auto* p = static_cast<uint8_t*>(data);
-    while (size > 0) {
-        ssize_t n;
-        if (tls_enabled_) {
-            n = SSL_read(ssl_, p, static_cast<int>(size));
-        } else {
-            n = ::recv(fd_, p, size, 0);
-        }
-        if (n <= 0) return false;
-        p += n;
-        size -= static_cast<size_t>(n);
-    }
+    WakeIoThread();
     return true;
 }
 
 bool CloudTunnel::SendJson(const nlohmann::json& value) {
-    std::lock_guard<std::mutex> lock(send_mu_);
-    // Guard against background producers (tick thread, log flusher, runtime
-    // event callbacks) that race ahead of the TLS+WS handshake. Writing a
-    // WebSocket frame onto the SSL session while SSL_connect() is still in
-    // flight makes OpenSSL emit it as an early Application Data record,
-    // which Cloudflare fatally rejects with `unexpected_message`.
     if (!connected_.load()) return false;
-    if (fd_ < 0) return false;
-    const std::string payload = value.dump();
-    std::vector<uint8_t> frame;
-    frame.push_back(0x81);
-    if (payload.size() < 126) {
-        frame.push_back(static_cast<uint8_t>(0x80 | payload.size()));
-    } else if (payload.size() <= 0xffff) {
-        frame.push_back(0x80 | 126);
-        frame.push_back(static_cast<uint8_t>(payload.size() >> 8));
-        frame.push_back(static_cast<uint8_t>(payload.size()));
-    } else {
-        return false;
-    }
-    uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
-    frame.insert(frame.end(), std::begin(mask), std::end(mask));
-    for (size_t i = 0; i < payload.size(); ++i) {
-        frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
-    }
-    return TransportSend(frame.data(), frame.size());
+    return EnqueueFrame(
+        0x1,
+        value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
 }
 
-bool CloudTunnel::ReadJson(nlohmann::json* value) {
-    uint8_t header[2] = {};
-    if (!TransportRecv(header, sizeof(header))) return false;
-    const uint8_t opcode = header[0] & 0x0f;
-    if (opcode == 0x8) return false;
-    if (opcode != 0x1) return false;
-    bool masked = (header[1] & 0x80) != 0;
-    uint64_t len = header[1] & 0x7f;
-    if (len == 126) {
-        uint8_t ext[2];
-        if (!TransportRecv(ext, sizeof(ext))) return false;
-        len = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
-    } else if (len == 127) {
-        return false;
+bool CloudTunnel::HandleInboundMessage(const nlohmann::json& message) {
+    const std::string type = message.value("type", "");
+    // Cloud-pushed pairing events and streaming tunnel messages are one-way;
+    // everything else is a request expecting a response on the same envelope id.
+    if (type == "device.paired") {
+        HandleDevicePaired(message.value("payload", nlohmann::json::object()));
+        return true;
     }
-    uint8_t mask[4] = {};
-    if (masked && !TransportRecv(mask, sizeof(mask))) return false;
-    std::string payload(len, '\0');
-    if (len > 0 && !TransportRecv(payload.data(), static_cast<size_t>(len))) return false;
-    if (masked) {
-        for (size_t i = 0; i < payload.size(); ++i) {
-            payload[i] = static_cast<char>(static_cast<uint8_t>(payload[i]) ^ mask[i % 4]);
+    if (type == "device.pair_invalid") {
+        HandleDevicePairInvalid();
+        return false;  // Reconnect with a fresh code.
+    }
+    if (type == "device.unauthorized") {
+        HandleDeviceUnauthorized(message.value("payload", nlohmann::json::object()));
+        return false;  // Reconnect; a rejected token may now need a pair code.
+    }
+    if (type == "host.tcp_tunnel.data") {
+        HandleTcpTunnelData(message.value("payload", nlohmann::json::object()));
+        return true;
+    }
+    if (type == "host.tcp_tunnel.close") {
+        HandleTcpTunnelClose(message.value("payload", nlohmann::json::object()));
+        return true;
+    }
+    auto reply = HandleRequest(message);
+    if (!reply.is_null()) {
+        SendJson(std::move(reply));
+    }
+    return true;
+}
+
+void CloudTunnel::RunSessionLoop() {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kWsPingInterval = std::chrono::seconds(45);
+    constexpr auto kWsPongTimeout = std::chrono::seconds(45);
+
+    auto last_rx_at = Clock::now();
+    auto ping_sent_at = last_rx_at;
+    bool awaiting_pong = false;
+    bool write_wants_read = false;
+    bool read_wants_write = false;
+
+    std::vector<uint8_t> tx_frame;
+    size_t tx_offset = 0;
+    std::string frag_buf;
+    bool in_frag = false;
+
+    auto pull_next_tx = [&]() -> bool {
+        if (tx_offset < tx_frame.size()) return true;
+        tx_frame.clear();
+        tx_offset = 0;
+        std::lock_guard<std::mutex> lock(send_queue_mu_);
+        if (send_queue_.empty()) return false;
+        tx_frame = std::move(send_queue_.front());
+        send_queue_.pop_front();
+        return true;
+    };
+
+    while (running_) {
+        const auto now = Clock::now();
+        if (awaiting_pong && now - ping_sent_at >= kWsPongTimeout) {
+            std::cerr << "cloud tunnel ping timed out; reconnecting\n";
+            return;
+        }
+        if (!awaiting_pong && now - last_rx_at >= kWsPingInterval) {
+            (void)EnqueueFrame(0x9, "ping");
+            awaiting_pong = true;
+            ping_sent_at = now;
+        }
+
+        // 1. Drain outbound frames unless OpenSSL asked to wait for readability.
+        bool write_blocked_on_pollout = false;
+        if (!write_wants_read) {
+            while (pull_next_tx()) {
+                size_t n = 0;
+                const auto st = RawWrite(tx_frame.data() + tx_offset,
+                                         tx_frame.size() - tx_offset, &n);
+                if (st == IoStatus::kOk) {
+                    tx_offset += n;
+                    if (tx_offset >= tx_frame.size()) {
+                        tx_frame.clear();
+                        tx_offset = 0;
+                    }
+                    continue;
+                }
+                if (st == IoStatus::kWantWrite) {
+                    write_blocked_on_pollout = true;
+                    break;
+                }
+                if (st == IoStatus::kWantRead) {
+                    write_wants_read = true;
+                    break;
+                }
+                return;  // Closed / fatal error
+            }
+        }
+
+        // 2. Drain inbound bytes unless OpenSSL asked to wait for writability.
+        if (!read_wants_write) {
+            uint8_t chunk[16384];
+            size_t total_read = 0;
+            while (total_read < 65536) {
+                size_t n = 0;
+                const auto st = RawRead(chunk, sizeof(chunk), &n);
+                if (st == IoStatus::kOk) {
+                    rx_buf_.insert(rx_buf_.end(), chunk, chunk + n);
+                    total_read += n;
+                    if (rx_buf_.size() > kMaxWsFrameBytes + 16) {
+                        std::cerr << "cloud tunnel rx buffer exceeded limit; reconnecting\n";
+                        return;
+                    }
+                    continue;
+                }
+                if (st == IoStatus::kWantRead) break;
+                if (st == IoStatus::kWantWrite) {
+                    read_wants_write = true;
+                    break;
+                }
+                return;  // EOF / fatal error
+            }
+        }
+
+        // 3. Parse all complete WebSocket frames currently in `rx_buf_`.
+        bool enqueued_reply = false;
+        size_t consumed = 0;
+        while (rx_buf_.size() - consumed >= 2) {
+            const uint8_t* p = rx_buf_.data() + consumed;
+            const size_t avail = rx_buf_.size() - consumed;
+            const bool fin = (p[0] & 0x80) != 0;
+            const uint8_t opcode = p[0] & 0x0f;
+            const bool masked = (p[1] & 0x80) != 0;
+            uint64_t len = p[1] & 0x7f;
+            size_t hdr_len = 2;
+            if (len == 126) {
+                if (avail < hdr_len + 2) break;
+                len = (static_cast<uint64_t>(p[2]) << 8) | p[3];
+                hdr_len += 2;
+            } else if (len == 127) {
+                if (avail < hdr_len + 8) break;
+                len = 0;
+                for (int i = 0; i < 8; ++i) {
+                    len = (len << 8) | p[2 + i];
+                }
+                hdr_len += 8;
+            }
+            if (len > kMaxWsFrameBytes) {
+                std::cerr << "cloud tunnel frame too large (" << len << " bytes); reconnecting\n";
+                return;
+            }
+            if (masked) hdr_len += 4;
+            if (avail < hdr_len + len) break;
+
+            std::string payload(static_cast<size_t>(len), '\0');
+            if (len > 0) {
+                std::memcpy(payload.data(), p + hdr_len, static_cast<size_t>(len));
+                if (masked) {
+                    const uint8_t* mask = p + hdr_len - 4;
+                    for (size_t i = 0; i < payload.size(); ++i) {
+                        payload[i] = static_cast<char>(
+                            static_cast<uint8_t>(payload[i]) ^ mask[i & 3]);
+                    }
+                }
+            }
+            consumed += hdr_len + static_cast<size_t>(len);
+            last_rx_at = Clock::now();
+            awaiting_pong = false;
+
+            if (opcode == 0x8) {
+                return;  // Close frame
+            }
+            if (opcode == 0x9) {
+                // RFC 6455 §5.5.2: answer Ping with Pong echoing the payload.
+                if (payload.size() <= 125) {
+                    (void)EnqueueFrame(0xA, payload);
+                    enqueued_reply = true;
+                }
+                continue;
+            }
+            if (opcode == 0xA) {
+                continue;  // Pong frame
+            }
+            if (opcode == 0x1 || opcode == 0x0) {
+                if (opcode == 0x1) {
+                    frag_buf.clear();
+                    in_frag = !fin;
+                } else if (!in_frag) {
+                    return;  // Unexpected continuation frame
+                }
+                if (frag_buf.size() + payload.size() > kMaxWsFrameBytes) {
+                    return;
+                }
+                frag_buf.append(payload);
+                if (fin) {
+                    in_frag = false;
+                    auto parsed = nlohmann::json::parse(frag_buf, nullptr, false);
+                    frag_buf.clear();
+                    if (parsed.is_discarded()) return;
+                    if (!HandleInboundMessage(parsed)) return;
+                    enqueued_reply = true;
+                }
+                continue;
+            }
+            // Unknown non-control opcode
+            return;
+        }
+        if (consumed > 0) {
+            rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(consumed));
+        }
+
+        // Immediately flush replies/pongs or buffered decrypted TLS bytes
+        // without sleeping in poll().
+        if (enqueued_reply && !write_blocked_on_pollout && !write_wants_read) {
+            continue;
+        }
+        if (tls_enabled_ && !read_wants_write && SSL_pending(ssl_) > 0) {
+            continue;
+        }
+
+        // 4. Wait for socket readiness, outbound queue wakeup, or next ping timer.
+        const bool has_pending_tx = [&]() {
+            if (tx_offset < tx_frame.size()) return true;
+            std::lock_guard<std::mutex> lock(send_queue_mu_);
+            return !send_queue_.empty();
+        }();
+        if (has_pending_tx && !write_blocked_on_pollout && !write_wants_read) {
+            continue;
+        }
+
+        const auto next_deadline = awaiting_pong
+            ? (ping_sent_at + kWsPongTimeout)
+            : (last_rx_at + kWsPingInterval);
+        auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            next_deadline - Clock::now()).count();
+        if (wait_ms < 10) wait_ms = 10;
+        if (wait_ms > 5000) wait_ms = 5000;
+
+        struct pollfd pfds[2]{};
+        pfds[0].fd = fd_;
+        pfds[0].events = 0;
+        if (!read_wants_write || write_wants_read) pfds[0].events |= POLLIN;
+        if ((has_pending_tx && !write_wants_read) || read_wants_write) pfds[0].events |= POLLOUT;
+        nfds_t nfds = 1;
+        if (wake_fd_ >= 0) {
+            pfds[1].fd = wake_fd_;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        const int rc = ::poll(pfds, nfds, static_cast<int>(wait_ms));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drained = 0;
+            while (::read(wake_fd_, &drained, sizeof(drained)) > 0) {}
+        }
+        if (pfds[0].revents & POLLIN) write_wants_read = false;
+        if (pfds[0].revents & POLLOUT) read_wants_write = false;
+        if ((pfds[0].revents & (POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) {
+            return;
         }
     }
-    auto parsed = nlohmann::json::parse(payload, nullptr, false);
-    if (parsed.is_discarded()) return false;
-    *value = std::move(parsed);
-    return true;
 }
 
 void CloudTunnel::ThreadMain() {
@@ -815,11 +1258,19 @@ void CloudTunnel::ThreadMain() {
     auto interruptible_sleep = [this](std::chrono::seconds delay) {
         const auto deadline = Clock::now() + delay;
         while (running_ && Clock::now() < deadline) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - Clock::now());
-            const auto slice = std::min<std::chrono::milliseconds>(
-                remaining, std::chrono::milliseconds(200));
-            std::this_thread::sleep_for(slice);
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - Clock::now()).count();
+            if (remaining <= 0) break;
+            if (wake_fd_ >= 0) {
+                struct pollfd pfd{wake_fd_, POLLIN, 0};
+                const int rc = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(remaining, 1000)));
+                if (rc > 0 && (pfd.revents & POLLIN)) {
+                    uint64_t drained = 0;
+                    while (::read(wake_fd_, &drained, sizeof(drained)) > 0) {}
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(remaining, 200)));
+            }
         }
     };
 
@@ -839,6 +1290,7 @@ void CloudTunnel::ThreadMain() {
 
         std::string error;
         if (!Connect(&error)) {
+            if (!running_) break;
             std::cerr << "cloud tunnel connect failed: " << error
                       << " (retrying in " << backoff.count() << "s)\n";
             interruptible_sleep(backoff);
@@ -864,34 +1316,7 @@ void CloudTunnel::ThreadMain() {
                       << "[INFO] pairing code: " << FormatPairCodeChunked(code_snapshot) << "\n";
         }
 
-        while (running_) {
-            nlohmann::json message;
-            if (!ReadJson(&message)) break;
-            const std::string type = message.value("type", "");
-            // Cloud-pushed pairing events are one-way; everything else is a
-            // request that expects a response on the same envelope id.
-            if (type == "device.paired") {
-                HandleDevicePaired(message.value("payload", nlohmann::json::object()));
-                continue;
-            }
-            if (type == "device.pair_invalid") {
-                HandleDevicePairInvalid();
-                break;  // Reconnect with a fresh code.
-            }
-            if (type == "device.unauthorized") {
-                HandleDeviceUnauthorized(message.value("payload", nlohmann::json::object()));
-                break;  // Reconnect; a rejected token may now need a pair code.
-            }
-            // Most handlers return a reply envelope here. host.update
-            // also returns one (a synchronous "accepted" ack) but
-            // additionally spawns a worker thread that may push a
-            // best-effort apt-failure envelope later on the same id
-            // — see HandleHostUpdate for the full rationale.
-            auto reply = HandleRequest(message);
-            if (!reply.is_null()) {
-                SendJson(std::move(reply));
-            }
-        }
+        RunSessionLoop();
 
         Disconnect();
         // Reset the backoff only when the session was healthy long enough
@@ -1057,8 +1482,11 @@ nlohmann::json CloudTunnel::HostResourcesPayload() const {
         {"socket_path", config_.socket_path},
         {"runtime_path", config_.runtime_path},
         {"daemon_version", TENBOX_VERSION},
-        {"daemon_uptime_seconds", std::max<int64_t>(0, UnixNow() - start_time_seconds_)},
+        {"daemon_uptime_seconds", std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - start_time_).count())},
         {"cloud_connected", connected_.load()},
+        {"remote_exec_enabled", !IsEnvDisabled("TENBOX_DISABLE_REMOTE_EXEC")},
+        {"ssh_tunnel_enabled", !IsEnvDisabled("TENBOX_DISABLE_SSH_TUNNEL")},
         {"tenbox_vm_memory_bytes", vm_rss},
         {"image_cache_bytes", CachedDirectorySizeBytes(images_dir)},
         {"encoder_caps", EncoderCapabilitiesCached()},
@@ -1247,6 +1675,10 @@ nlohmann::json CloudTunnel::HandleRequest(const nlohmann::json& request) {
         payload = runtime_manager_.Logs(vm_id, request.value("lines", 200));
     } else if (type == "host.update") {
         return HandleHostUpdate(id, request.value("payload", nlohmann::json::object()));
+    } else if (type == "host.exec") {
+        return HandleHostExec(id, request.value("payload", nlohmann::json::object()));
+    } else if (type == "host.tcp_tunnel.open") {
+        payload = HandleTcpTunnelOpen(request.value("payload", nlohmann::json::object()));
     } else {
         return {{"id", id}, {"type", type + ".response"}, {"host_id", host_id_},
                 {"vm_id", vm_id}, {"payload", Error("unknown_request", "unknown cloud request: " + type)}};
@@ -1344,6 +1776,539 @@ nlohmann::json CloudTunnel::HandleHostUpdate(const std::string& id,
         {"from", from_version},
         {"to", target_version.empty() ? std::string() : target_version},
     }));
+}
+
+nlohmann::json CloudTunnel::HandleHostExec(const std::string& id,
+                                           const nlohmann::json& payload) {
+    constexpr const char* kType = "host.exec.response";
+    auto build_envelope = [&](nlohmann::json body) {
+        return nlohmann::json{
+            {"id", id},
+            {"type", kType},
+            {"host_id", host_id_},
+            {"payload", std::move(body)},
+        };
+    };
+
+    if (IsEnvDisabled("TENBOX_DISABLE_REMOTE_EXEC")) {
+        return build_envelope(Error("remote_exec_disabled",
+                                    "remote host exec is disabled by TENBOX_DISABLE_REMOTE_EXEC"));
+    }
+
+    const std::string command = payload.value("command", "");
+    if (command.empty()) {
+        return build_envelope(Error("exec_invalid", "command is required"));
+    }
+    if (command.size() > 65536) {
+        return build_envelope(Error("exec_invalid", "command exceeds 64KB limit"));
+    }
+    const std::string cwd = payload.value("cwd", "");
+    int timeout_ms = payload.value("timeout_ms", 30000);
+    timeout_ms = std::max(1000, std::min(120000, timeout_ms));
+    int max_output_bytes = payload.value("max_output_bytes", 262144);
+    max_output_bytes = std::max(4096, std::min(1048576, max_output_bytes));
+
+    const int prev_execs = active_exec_count_.fetch_add(1);
+    if (prev_execs >= kMaxConcurrentExecs) {
+        active_exec_count_.fetch_sub(1);
+        return build_envelope(Error("exec_busy", "too many concurrent host.exec commands"));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(workers_mu_);
+        active_workers_++;
+    }
+
+    const std::string host_id = host_id_;
+    std::thread([this, id, host_id, command, cwd, timeout_ms, max_output_bytes]() {
+        pthread_setname_np(pthread_self(), "host-exec");
+        struct WorkerGuard {
+            CloudTunnel* self;
+            ~WorkerGuard() {
+                self->active_exec_count_.fetch_sub(1);
+                std::lock_guard<std::mutex> lock(self->workers_mu_);
+                self->active_workers_--;
+                if (self->active_workers_ == 0) self->workers_cv_.notify_all();
+            }
+        } guard{this};
+
+        auto send_reply = [&](nlohmann::json body) {
+            (void)SendJson({
+                {"id", id},
+                {"type", "host.exec.response"},
+                {"host_id", host_id},
+                {"payload", std::move(body)},
+            });
+        };
+
+        int out_pipe[2] = {-1, -1};
+        int err_pipe[2] = {-1, -1};
+        if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+            send_reply(Error("exec_failed", std::string("pipe2 stdout failed: ") + std::strerror(errno)));
+            return;
+        }
+        if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+            send_reply(Error("exec_failed", std::string("pipe2 stderr failed: ") + std::strerror(errno)));
+            return;
+        }
+
+        const auto started_at = std::chrono::steady_clock::now();
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            const int err = errno;
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+            ::close(err_pipe[0]);
+            ::close(err_pipe[1]);
+            send_reply(Error("exec_failed", std::string("fork failed: ") + std::strerror(err)));
+            return;
+        }
+        if (pid == 0) {
+            // Child process: isolate in its own session/pgrp so timeout kills
+            // all descendants cleanly.
+            (void)::setsid();
+            const int devnull = ::open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                (void)::dup2(devnull, STDIN_FILENO);
+                if (devnull > STDERR_FILENO) ::close(devnull);
+            }
+            (void)::dup2(out_pipe[1], STDOUT_FILENO);
+            (void)::dup2(err_pipe[1], STDERR_FILENO);
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+            ::close(err_pipe[0]);
+            ::close(err_pipe[1]);
+            if (!cwd.empty()) {
+                if (::chdir(cwd.c_str()) != 0) {
+                    const char* msg = "chdir failed\n";
+                    const ssize_t ignored = ::write(STDERR_FILENO, msg, std::strlen(msg));
+                    (void)ignored;
+                    _exit(126);
+                }
+            }
+            ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+
+        ::close(out_pipe[1]);
+        ::close(err_pipe[1]);
+        (void)::fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+        (void)::fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+
+        std::string stdout_buf;
+        std::string stderr_buf;
+        bool out_eof = false;
+        bool err_eof = false;
+        bool truncated = false;
+        bool timed_out = false;
+        const auto deadline = started_at + std::chrono::milliseconds(timeout_ms);
+
+        auto drain_pipe = [&](int fd, std::string& dst, bool& eof) {
+            char buf[8192];
+            while (true) {
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n > 0) {
+                    const size_t total = stdout_buf.size() + stderr_buf.size();
+                    if (total < static_cast<size_t>(max_output_bytes)) {
+                        const size_t room = static_cast<size_t>(max_output_bytes) - total;
+                        const size_t take = std::min(room, static_cast<size_t>(n));
+                        dst.append(buf, take);
+                        if (take < static_cast<size_t>(n)) truncated = true;
+                    } else {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                if (n == 0) {
+                    eof = true;
+                    break;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                eof = true;
+                break;
+            }
+        };
+
+        while ((!out_eof || !err_eof) && running_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                timed_out = true;
+                break;
+            }
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            if (rem_ms > 500) rem_ms = 500;
+            if (rem_ms < 10) rem_ms = 10;
+
+            struct pollfd pfds[2]{};
+            nfds_t nfds = 0;
+            int out_idx = -1;
+            int err_idx = -1;
+            if (!out_eof) {
+                out_idx = static_cast<int>(nfds);
+                pfds[nfds++] = {out_pipe[0], POLLIN, 0};
+            }
+            if (!err_eof) {
+                err_idx = static_cast<int>(nfds);
+                pfds[nfds++] = {err_pipe[0], POLLIN, 0};
+            }
+            const int rc = ::poll(pfds, nfds, static_cast<int>(rem_ms));
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (rc == 0) continue;
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                drain_pipe(out_pipe[0], stdout_buf, out_eof);
+            }
+            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                drain_pipe(err_pipe[0], stderr_buf, err_eof);
+            }
+        }
+
+        if (timed_out || !running_) {
+            (void)::kill(-pid, SIGKILL);
+        }
+        ::close(out_pipe[0]);
+        ::close(err_pipe[0]);
+
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+        int exit_code = -1;
+        int sig = 0;
+        if (WIFEXITED(status)) {
+            exit_code = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            sig = WTERMSIG(status);
+        }
+        const auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started_at).count();
+
+        std::cerr << "[INFO] host.exec completed (id=" << id
+                  << ", exit=" << exit_code
+                  << ", signal=" << sig
+                  << ", timed_out=" << (timed_out ? "true" : "false")
+                  << ", duration_ms=" << duration_ms << ")\n";
+
+        send_reply(Ok({
+            {"exit_code", exit_code},
+            {"signal", sig},
+            {"timed_out", timed_out},
+            {"truncated", truncated},
+            {"duration_ms", duration_ms},
+            {"stdout", std::move(stdout_buf)},
+            {"stderr", std::move(stderr_buf)},
+        }));
+    }).detach();
+
+    // Async reply will be sent by the worker thread on the same envelope id.
+    return nullptr;
+}
+
+nlohmann::json CloudTunnel::HandleTcpTunnelOpen(const nlohmann::json& payload) {
+    if (IsEnvDisabled("TENBOX_DISABLE_SSH_TUNNEL")) {
+        return Error("ssh_tunnel_disabled",
+                     "SSH reverse tunnel is disabled by TENBOX_DISABLE_SSH_TUNNEL");
+    }
+    const std::string tunnel_id = payload.value("tunnel_id", "");
+    if (tunnel_id.empty()) {
+        return Error("tunnel_invalid", "tunnel_id is required");
+    }
+    // Restrict strictly to loopback SSH port so the tunnel cannot be used as
+    // a generic SSRF proxy into arbitrary LAN/localhost services.
+    const uint16_t ssh_port = ConfiguredSshPort();
+
+    {
+        std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+        if (tcp_tunnels_.size() >= kMaxTcpTunnels) {
+            return Error("tunnel_limit", "too many concurrent SSH tunnels");
+        }
+        if (tcp_tunnels_.count(tunnel_id) > 0) {
+            return Error("tunnel_exists", "tunnel_id already exists");
+        }
+    }
+
+    int sock_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock_fd < 0) {
+        return Error("tunnel_connect_failed",
+                     std::string("socket failed: ") + std::strerror(errno));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(ssh_port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool connected = false;
+    int last_errno = 0;
+    if (::connect(sock_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        connected = true;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd{sock_fd, POLLOUT, 0};
+        const int rc = ::poll(&pfd, 1, 5000);
+        if (rc > 0) {
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (::getsockopt(sock_fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                connected = true;
+            } else {
+                last_errno = so_err != 0 ? so_err : ETIMEDOUT;
+            }
+        } else {
+            last_errno = (rc == 0) ? ETIMEDOUT : errno;
+        }
+    } else {
+        last_errno = errno;
+    }
+
+    if (!connected) {
+        ::close(sock_fd);
+        return Error("tunnel_connect_failed",
+                     "failed to connect 127.0.0.1:" + std::to_string(ssh_port) +
+                     " (" + std::strerror(last_errno) + ")");
+    }
+    const int one = 1;
+    (void)::setsockopt(sock_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)::setsockopt(sock_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+
+    const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd < 0) {
+        ::close(sock_fd);
+        return Error("tunnel_connect_failed",
+                     std::string("eventfd failed: ") + std::strerror(errno));
+    }
+
+    auto tunnel = std::make_shared<TcpTunnel>();
+    tunnel->tunnel_id = tunnel_id;
+    tunnel->sock_fd = sock_fd;
+    tunnel->wake_fd = wake_fd;
+    {
+        std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+        if (tcp_tunnels_.size() >= kMaxTcpTunnels || tcp_tunnels_.count(tunnel_id) > 0) {
+            ::close(sock_fd);
+            ::close(wake_fd);
+            return Error("tunnel_limit", "too many concurrent SSH tunnels");
+        }
+        tcp_tunnels_.emplace(tunnel_id, tunnel);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(workers_mu_);
+        active_workers_++;
+    }
+
+    const std::string host_id = host_id_;
+    std::cerr << "[INFO] host.tcp_tunnel opened (tunnel_id=" << tunnel_id
+              << ", target=127.0.0.1:" << ssh_port << ")\n";
+
+    std::thread([this, tunnel, host_id]() {
+        pthread_setname_np(pthread_self(), "tcp-tunnel");
+        std::string close_reason = "eof";
+        std::vector<uint8_t> tx_buf;
+        size_t tx_offset = 0;
+
+        auto pull_tx = [&]() -> bool {
+            if (tx_offset < tx_buf.size()) return true;
+            tx_buf.clear();
+            tx_offset = 0;
+            std::lock_guard<std::mutex> lock(tunnel->tx_mu);
+            if (tunnel->tx_queue.empty()) return false;
+            tx_buf = std::move(tunnel->tx_queue.front());
+            tunnel->tx_queue.pop_front();
+            tunnel->tx_queued_bytes -= tx_buf.size();
+            return true;
+        };
+
+        while (running_ && tunnel->open.load() && connected_.load()) {
+            // 1. Drain outbound data to local sshd.
+            bool want_pollout = false;
+            while (pull_tx()) {
+                const ssize_t n = ::send(tunnel->sock_fd,
+                                         tx_buf.data() + tx_offset,
+                                         tx_buf.size() - tx_offset,
+                                         MSG_NOSIGNAL);
+                if (n > 0) {
+                    tx_offset += static_cast<size_t>(n);
+                    if (tx_offset >= tx_buf.size()) {
+                        tx_buf.clear();
+                        tx_offset = 0;
+                    }
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    want_pollout = true;
+                    break;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                close_reason = "write_error";
+                tunnel->open.store(false);
+                break;
+            }
+            if (!tunnel->open.load()) break;
+
+            // 2. Drain inbound data from local sshd and forward to cloud.
+            uint8_t rx_chunk[24576];
+            for (int iter = 0; iter < 4; ++iter) {
+                const ssize_t n = ::recv(tunnel->sock_fd, rx_chunk, sizeof(rx_chunk), 0);
+                if (n > 0) {
+                    std::vector<uint8_t> bytes(rx_chunk, rx_chunk + n);
+                    if (!SendJson({
+                            {"id", GenerateUuid()},
+                            {"type", "host.tcp_tunnel.data"},
+                            {"host_id", host_id},
+                            {"payload", {
+                                {"tunnel_id", tunnel->tunnel_id},
+                                {"data", Base64Encode(bytes)},
+                            }},
+                        })) {
+                        close_reason = "cloud_send_failed";
+                        tunnel->open.store(false);
+                        break;
+                    }
+                    continue;
+                }
+                if (n == 0) {
+                    close_reason = "eof";
+                    tunnel->open.store(false);
+                    break;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                close_reason = "read_error";
+                tunnel->open.store(false);
+                break;
+            }
+            if (!tunnel->open.load()) break;
+
+            // 3. Poll local socket and wakeup fd.
+            const bool has_more_tx = [&]() {
+                if (tx_offset < tx_buf.size()) return true;
+                std::lock_guard<std::mutex> lock(tunnel->tx_mu);
+                return !tunnel->tx_queue.empty();
+            }();
+            if (has_more_tx && !want_pollout) continue;
+
+            struct pollfd pfds[2]{};
+            pfds[0].fd = tunnel->sock_fd;
+            pfds[0].events = static_cast<short>(POLLIN | (has_more_tx ? POLLOUT : 0));
+            pfds[1].fd = tunnel->wake_fd;
+            pfds[1].events = POLLIN;
+            const int rc = ::poll(pfds, 2, 1000);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                close_reason = "poll_error";
+                break;
+            }
+            if (pfds[1].revents & POLLIN) {
+                uint64_t drained = 0;
+                while (::read(tunnel->wake_fd, &drained, sizeof(drained)) > 0) {}
+            }
+            if ((pfds[0].revents & (POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) {
+                close_reason = "socket_error";
+                break;
+            }
+        }
+
+        tunnel->open.store(false);
+        {
+            std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+            auto it = tcp_tunnels_.find(tunnel->tunnel_id);
+            if (it != tcp_tunnels_.end() && it->second == tunnel) {
+                tcp_tunnels_.erase(it);
+            }
+        }
+        ::shutdown(tunnel->sock_fd, SHUT_RDWR);
+        ::close(tunnel->sock_fd);
+        ::close(tunnel->wake_fd);
+
+        if (connected_.load()) {
+            (void)SendJson({
+                {"id", GenerateUuid()},
+                {"type", "host.tcp_tunnel.close"},
+                {"host_id", host_id},
+                {"payload", {
+                    {"tunnel_id", tunnel->tunnel_id},
+                    {"reason", close_reason},
+                }},
+            });
+        }
+        std::cerr << "[INFO] host.tcp_tunnel closed (tunnel_id=" << tunnel->tunnel_id
+                  << ", reason=" << close_reason << ")\n";
+
+        {
+            std::lock_guard<std::mutex> lock(workers_mu_);
+            active_workers_--;
+            if (active_workers_ == 0) workers_cv_.notify_all();
+        }
+    }).detach();
+
+    return {
+        {"tunnel_id", tunnel_id},
+        {"port", ssh_port},
+    };
+}
+
+void CloudTunnel::HandleTcpTunnelData(const nlohmann::json& payload) {
+    const std::string tunnel_id = payload.value("tunnel_id", "");
+    const std::string b64 = payload.value("data", "");
+    if (tunnel_id.empty() || b64.empty()) return;
+
+    std::shared_ptr<TcpTunnel> tunnel;
+    {
+        std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+        auto it = tcp_tunnels_.find(tunnel_id);
+        if (it == tcp_tunnels_.end()) return;
+        tunnel = it->second;
+    }
+    if (!tunnel->open.load()) return;
+
+    auto bytes = Base64Decode(b64);
+    if (bytes.empty()) return;
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> lock(tunnel->tx_mu);
+        if (tunnel->tx_queued_bytes + bytes.size() > kMaxTcpTunnelQueueBytes) {
+            overflow = true;
+        } else {
+            tunnel->tx_queued_bytes += bytes.size();
+            tunnel->tx_queue.push_back(std::move(bytes));
+        }
+    }
+    if (overflow) {
+        tunnel->open.store(false);
+    }
+    WakeEventFd(tunnel->wake_fd);
+}
+
+void CloudTunnel::HandleTcpTunnelClose(const nlohmann::json& payload) {
+    const std::string tunnel_id = payload.value("tunnel_id", "");
+    if (tunnel_id.empty()) return;
+    std::shared_ptr<TcpTunnel> tunnel;
+    {
+        std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+        auto it = tcp_tunnels_.find(tunnel_id);
+        if (it == tcp_tunnels_.end()) return;
+        tunnel = it->second;
+        tcp_tunnels_.erase(it);
+    }
+    tunnel->open.store(false);
+    WakeEventFd(tunnel->wake_fd);
+}
+
+void CloudTunnel::CloseAllTcpTunnels() {
+    std::unordered_map<std::string, std::shared_ptr<TcpTunnel>> copy;
+    {
+        std::lock_guard<std::mutex> lock(tcp_tunnels_mu_);
+        copy.swap(tcp_tunnels_);
+    }
+    for (auto& [id, tunnel] : copy) {
+        (void)id;
+        tunnel->open.store(false);
+        WakeEventFd(tunnel->wake_fd);
+    }
 }
 
 nlohmann::json CloudTunnel::ImageListPayload() const {
@@ -1676,7 +2641,7 @@ std::shared_ptr<WebRtcPeer> CloudTunnel::CreateRemotePeer(
             std::fflush(stdout);
             std::thread([this, session_id, vm_id, reason]() {
                 pthread_setname_np(pthread_self(), "webrtc-close");
-                if (fd_ >= 0) {
+                if (connected_.load()) {
                     (void)SendJson({
                         {"id", GenerateUuid()},
                         {"type", "remote_session.closed"},
@@ -1702,7 +2667,7 @@ std::shared_ptr<WebRtcPeer> CloudTunnel::CreateRemotePeer(
         });
         peer->SetLocalIceCandidateHandler(
             [this, session_id, vm_id](nlohmann::json candidate) {
-                if (fd_ < 0) return;
+                if (!connected_.load()) return;
                 nlohmann::json payload = {
                     {"session_id", session_id},
                 };
@@ -1886,7 +2851,7 @@ nlohmann::json CloudTunnel::CreateRemoteSession(const std::string& vm_id, const 
             // browser's WS stays open, no business event fires, and the
             // panel only ever sees an `iceConnectionState=disconnected`
             // that the UI today silently swallows into the log.
-            if (fd_ >= 0) {
+            if (connected_.load()) {
                 (void)SendJson({
                     {"id", GenerateUuid()},
                     {"type", "remote_session.closed"},
@@ -2235,7 +3200,7 @@ nlohmann::json CloudTunnel::VmResourcesSnapshot() const {
 }
 
 void CloudTunnel::PushVmCreated(const VmRecord& record) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id",      GenerateUuid()},
         {"type",    "vm.created"},
@@ -2246,7 +3211,7 @@ void CloudTunnel::PushVmCreated(const VmRecord& record) {
 }
 
 void CloudTunnel::PushVmEdited(const VmRecord& record) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id",      GenerateUuid()},
         {"type",    "vm.edited"},
@@ -2257,7 +3222,7 @@ void CloudTunnel::PushVmEdited(const VmRecord& record) {
 }
 
 void CloudTunnel::PushVmDeleted(const std::string& vm_id) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id",      GenerateUuid()},
         {"type",    "vm.deleted"},
@@ -2268,7 +3233,7 @@ void CloudTunnel::PushVmDeleted(const std::string& vm_id) {
 }
 
 void CloudTunnel::PushVmStateChanged(const std::string& vm_id, const VmRuntimeInfo& info) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id",      GenerateUuid()},
         {"type",    "vm.state_changed"},
@@ -2282,7 +3247,7 @@ void CloudTunnel::PushVmStateChanged(const std::string& vm_id, const VmRuntimeIn
 }
 
 void CloudTunnel::PushImageCachedAdded(const std::string& cache_id, const std::string& image_name) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id", GenerateUuid()},
         {"type", "image.cached.added"},
@@ -2295,7 +3260,7 @@ void CloudTunnel::PushImageCachedAdded(const std::string& cache_id, const std::s
 }
 
 void CloudTunnel::PushImageCachedRemoved(const std::string& cache_id) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id", GenerateUuid()},
         {"type", "image.cached.removed"},
@@ -2305,7 +3270,7 @@ void CloudTunnel::PushImageCachedRemoved(const std::string& cache_id) {
 }
 
 void CloudTunnel::PushDownloadProgress(const DownloadJob& job) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     (void)SendJson({
         {"id", GenerateUuid()},
         {"type", "image.download.progress"},
@@ -2315,7 +3280,7 @@ void CloudTunnel::PushDownloadProgress(const DownloadJob& job) {
 }
 
 void CloudTunnel::PushDownloadTerminal(const DownloadJob& job) {
-    if (fd_ < 0) return;
+    if (!connected_.load()) return;
     const std::string type = job.status == "done"
         ? "image.download.completed"
         : (job.status == "cancelled" ? "image.download.cancelled" : "image.download.failed");
